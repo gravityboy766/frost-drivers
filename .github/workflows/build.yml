@@ -1,0 +1,135 @@
+name: Frost production loaders
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate complete support matrix
+        run: python3 tools/validate_matrix.py
+      - id: matrix
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          print('matrix='+json.dumps({'include':json.loads(Path('profiles.json').read_text())},separators=(',',':')))
+          PY
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      FROST_KERNEL_REPO: ${{ matrix.repository }}
+      FROST_KERNEL_REF: ${{ matrix.ref }}
+      FROST_PROFILE_ID: ${{ matrix.id }}
+      KBUILD_MODPOST_WARN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore built module
+        id: modcache
+        uses: actions/cache@v4
+        with:
+          path: profile-output/${{ matrix.id }}
+          key: frost-mod-v2-${{ matrix.id }}-${{ matrix.ref }}-${{ hashFiles('src/**', 'profiles.json', 'configs/**', 'tools/build_profile.py', 'tools/validate_matrix.py') }}
+      - name: Helper toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+      - name: Kernel toolchain
+        if: steps.modcache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          sudo apt-get install -y -qq clang lld llvm libelf-dev libdw-dev zlib1g-dev flex bison bc dwarves rsync kmod cpio libssl-dev zstd
+      - name: Toolchain cache key
+        if: steps.modcache.outputs.cache-hit != 'true'
+        id: toolchain
+        run: echo "key=$(clang --version | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Restore prepared kernel
+        if: steps.modcache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: kernel
+          key: frost-kernel-v3-${{ runner.os }}-${{ matrix.id }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('profiles.json', 'configs/**', 'tools/build_profile.py', 'tools/validate_matrix.py') }}
+      - name: Checkout kernel
+        if: steps.modcache.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -d kernel/.git ]; then
+            git clone --depth=1 --branch "$FROST_KERNEL_REF" "$FROST_KERNEL_REPO" kernel
+          fi
+      - name: Build profile
+        if: steps.modcache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tools/build_profile.py "$FROST_PROFILE_ID" 2>&1 | tee build-profile.log
+      - name: Save diagnostic build output
+        if: failure() && steps.modcache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-${{ matrix.id }}
+          path: build-profile.log
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Build runtime helper and self-test
+        run: |
+          python3 - <<'PY'
+          import os
+          K=os.urandom(32); M=os.urandom(32)
+          Ko=bytes(a^b for a,b in zip(K,M))
+          open('frost.key','w').write(K.hex())
+          open('frost_key.h','w').write('#define FROST_KB '+','.join('0x%02x'%b for b in Ko)+'\n#define FROST_MB '+','.join('0x%02x'%b for b in M)+'\n')
+          PY
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -include frost_key.h -o frost-helper loader/frost_load.c
+          aarch64-linux-gnu-gcc -static -O2 -I src -o frost-test loader/frost_test.c
+          aarch64-linux-gnu-strip --strip-all frost-helper frost-test
+          mkdir -p single
+          python3 tools/pack_loader.py --inputs profile-output --helper frost-helper --output single/frost-loader.sh --key frost.key
+          shred -u frost.key frost_key.h 2>/dev/null || rm -f frost.key frost_key.h
+          cp frost-test single/
+          cp profile-output/"$FROST_PROFILE_ID"/profile.json single/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: profile-${{ matrix.id }}
+          path: profile-output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frost-${{ matrix.id }}
+          path: single/
+  bundle:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: profile-*
+          path: inputs
+          merge-multiple: true
+      - name: Package complete loader
+        env:
+          FROST_DRIVER_KEY: ${{ secrets.FROST_DRIVER_KEY }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          MODE=$(python3 tools/genkey.py)
+          INC=""
+          [ "$MODE" = baked ] && INC="-include frost_key.h"
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror $INC -o frost-helper loader/frost_load.c
+          aarch64-linux-gnu-strip --strip-all frost-helper
+          python3 tools/pack_loader.py --inputs inputs --helper frost-helper --expected profiles.json --output dist/frost-loader.sh --key frost.key
+          shred -u frost.key frost_key.h 2>/dev/null || rm -f frost.key frost_key.h
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frost-universal
+          path: dist/frost-loader.sh

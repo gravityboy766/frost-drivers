@@ -1,0 +1,11 @@
+obj-m += mz7x.o
+mz7x-y := frost.o
+ccflags-y += -fno-stack-protector
+ccflags-y += -ffixed-x18
+CFLAGS_frost.o += -ffixed-x18
+ifeq ($(FROST_LEGACY),1)
+ccflags-y += -fno-pic -fno-pie
+CFLAGS_frost.o += -fno-pic -fno-pie
+else
+ccflags-y += -mbranch-protection=bti
+endif
